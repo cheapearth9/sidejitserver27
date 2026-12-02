@@ -774,6 +774,26 @@ async fn handle_conn(mut sock: TcpStream, tx: mpsc::Sender<Job>) -> io::Result<(
         return write_response(&mut sock, 405, &err_json("Only GET is supported")).await;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // GET /scripts/<name>.js downloads the raw script (to import into LiveContainer).
+    if let Some(raw) = path.strip_prefix("/scripts/") {
+        let name = pct_decode(raw);
+        return match find_script(&name) {
+            Ok((file_name, source)) => {
+                let file_name = if file_name.ends_with(".js") {
+                    file_name
+                } else {
+                    format!("{file_name}.js")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Disposition: attachment; filename=\"{file_name}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",
+                    source.len()
+                );
+                sock.write_all(response.as_bytes()).await?;
+                sock.shutdown().await
+            }
+            Err(e) => write_response(&mut sock, 404, &err_json(&format!("{e:#}"))).await,
+        };
+    }
     let Some(route) = parse_route(path, query) else {
         return write_response(
             &mut sock,
