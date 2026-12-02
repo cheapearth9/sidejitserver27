@@ -319,6 +319,7 @@ enum Route {
         udid: String,
         target: String,
         script: Option<String>,
+        attach_running: bool,
     },
     Scripts,
     SetScript(String),
@@ -538,12 +539,16 @@ impl Worker {
                 udid,
                 target,
                 script,
+                attach_running,
             } => {
                 let provider = match device::provider_for_udid(&udid).await {
                     Ok(p) => p,
                     Err(_) => return (404, err_json("Invalid path or could not find device!")),
                 };
-                match self.enable(&provider, &udid, &target, script).await {
+                match self
+                    .enable(&provider, &udid, &target, script, attach_running)
+                    .await
+                {
                     Ok(Outcome::Done(msg)) => {
                         (200, serde_json::to_string(&msg).unwrap_or_default())
                     }
@@ -565,6 +570,7 @@ impl Worker {
         udid: &str,
         target: &str,
         script: Option<String>,
+        attach_running: bool,
     ) -> Result<Outcome> {
         let apps = installed_apps(provider, false).await?;
         let Some(app) = apps.iter().find(|a| a.name == target || a.bundle == target) else {
@@ -584,8 +590,19 @@ impl Worker {
             .filter(|p| &p.name == exe)
             .map(|p| p.pid)
             .max();
+        // Like SideJITServer: by default kill the app and relaunch it suspended
+        // with the debugger attached. LiveContainer kills and relaunches itself
+        // when it starts the guest app, so attaching to the old process is useless.
+        // Use ?attach=1 to attach to the running process instead (multitask / PID mode).
         let pid = match running {
-            Some(pid) => pid,
+            Some(pid) if attach_running => pid,
+            Some(old) => {
+                for s in self.sessions.iter().filter(|s| s.pid == old) {
+                    s.inner.stop_requested.store(true, Ordering::SeqCst);
+                }
+                self.sessions.retain(|s| s.pid != old);
+                device::launch_app_with(udid, &app.bundle, true, true).await?
+            }
             None => device::launch_app_with(udid, &app.bundle, true, false).await?,
         };
 
@@ -730,6 +747,7 @@ fn parse_route(path: &str, query: &str) -> Option<Route> {
             udid: u.clone(),
             target: t.clone(),
             script: query_param(query, "script"),
+            attach_running: query_param(query, "attach").is_some_and(|v| v != "0"),
         }),
         _ => None,
     }
