@@ -1,0 +1,36 @@
+[package]
+name = "jitserverd"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0"
+description = "Headless, SideJITServer-compatible JIT server built on JITserver's device and script code"
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+idevice = { version = "0.1.68", features = [
+  "core_device",
+  "core_device_proxy",
+  "cryptexd",
+  "debug_proxy",
+  "dvt",
+  "installation_proxy",
+  "mobile_image_mounter",
+  "rsd",
+  "tss",
+  "tunnel_tcp_stack",
+  "usbmuxd",
+] }
+plist = "1.9"
+rquickjs = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde_json = "1"
+tokio = { version = "1.52", features = ["full"] }
+
+# Keep memory use low enough to build on a 4 GB laptop.
+[profile.release]
+opt-level = 2
+codegen-units = 16
+lto = false
+debug = false
+strip = true

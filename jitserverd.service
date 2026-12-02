@@ -1,0 +1,13 @@
+[Unit]
+Description=jitserverd (SideJITServer-compatible JIT server)
+Wants=network-online.target
+After=network-online.target usbmuxd.service
+
+[Service]
+User=skibidi
+ExecStart=/usr/local/bin/jitserverd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
