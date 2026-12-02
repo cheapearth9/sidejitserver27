@@ -605,11 +605,12 @@ impl Worker {
         self.sessions.retain(|s| s.pid != pid);
 
         let session = device::attach_debugger(udid, pid).await?;
-        let attach = device::send_debug_command(&session, format!("vAttach;{pid:x}")).await?;
-        self.log(format!("attached to {} (pid {pid}): {attach}", app.name));
 
         match chosen {
             None => {
+                let attach =
+                    device::send_debug_command(&session, format!("vAttach;{pid:x}")).await?;
+                self.log(format!("attached to {} (pid {pid}): {attach}", app.name));
                 let detach = device::send_debug_command(&session, "D").await?;
                 self.log(format!("detached from pid {pid}: {detach}"));
                 Ok(Outcome::Done(format!("Enabled JIT for {:?}!", app.name)))
