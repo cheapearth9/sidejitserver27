@@ -870,10 +870,13 @@ async fn main() -> Result<()> {
 
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
     let verbose = cfg.verbose;
+    let started = std::time::Instant::now();
     thread::spawn(move || {
         while let Ok(event) = ev_rx.recv() {
             match event {
-                WorkerEvent::Log(message) => println!("[jit] {message}"),
+                WorkerEvent::Log(message) => {
+                    println!("[jit +{:.1}s] {message}", started.elapsed().as_secs_f32())
+                }
                 other => {
                     if verbose >= 2 {
                         println!("[event] {other:?}");
