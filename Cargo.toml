@@ -17,6 +17,7 @@ idevice = { version = "0.1.68", features = [
   "installation_proxy",
   "mobile_image_mounter",
   "rsd",
+  "tcp",
   "tss",
   "tunnel_tcp_stack",
   "usbmuxd",

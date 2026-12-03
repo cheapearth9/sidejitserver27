@@ -30,7 +30,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use idevice::{
-    IdeviceService, installation_proxy::InstallationProxyClient, provider::UsbmuxdProvider,
+    IdeviceService, installation_proxy::InstallationProxyClient, provider::IdeviceProvider,
 };
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -61,6 +61,7 @@ struct Config {
     pair: bool,
     file: Option<String>,
     script: String,
+    devices: Vec<(String, std::net::IpAddr)>,
 }
 
 fn print_help() {
@@ -78,6 +79,7 @@ Options (same as SideJITServer unless marked NEW):
   -p, --pair               Pair with one USB device (uses idevicepair), then continue
   -f, --file <DIR>         Copy the device's pairing file to DIR
   -t, --tunnel             Accepted for compatibility, ignored
+  -d, --device <UDID=IP>   NEW: reach a device directly by IP (e.g. Tailscale)
   -s, --script <NAME>      NEW: default JIT script for iOS 26+ TXM devices [default: universal.js]
   -h, --help               Print this help
 
@@ -118,6 +120,7 @@ fn parse_args() -> Config {
         pair: false,
         file: None,
         script: "universal.js".to_string(),
+        devices: Vec::new(),
     };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -147,6 +150,19 @@ fn parse_args() -> Config {
             "-p" | "--pair" => cfg.pair = true,
             "-f" | "--file" => cfg.file = Some(take_value(&args, &mut i, inline, &flag)),
             "-t" | "--tunnel" => {}
+            "-d" | "--device" => {
+                let v = take_value(&args, &mut i, inline, &flag);
+                let parsed = v
+                    .split_once('=')
+                    .and_then(|(u, ip)| Some((u.to_string(), ip.parse().ok()?)));
+                match parsed {
+                    Some(pair) => cfg.devices.push(pair),
+                    None => {
+                        eprintln!("--device expects UDID=IP, e.g. 0000-AAAA=100.64.0.2");
+                        exit(2)
+                    }
+                }
+            }
             "-s" | "--script" => cfg.script = take_value(&args, &mut i, inline, &flag),
             "-h" | "--help" => {
                 print_help();
@@ -358,7 +374,7 @@ fn err_json(e: impl std::fmt::Display) -> String {
     json!({ "ERROR": e.to_string() }).to_string()
 }
 
-async fn installed_apps(provider: &UsbmuxdProvider, all: bool) -> Result<Vec<AppEntry>> {
+async fn installed_apps(provider: &dyn IdeviceProvider, all: bool) -> Result<Vec<AppEntry>> {
     let mut client = InstallationProxyClient::connect(provider).await?;
     let apps = client.get_apps(Some("Any"), None).await?;
     let mut out = Vec::new();
@@ -566,7 +582,7 @@ impl Worker {
 
     async fn enable(
         &mut self,
-        provider: &UsbmuxdProvider,
+        provider: &dyn IdeviceProvider,
         udid: &str,
         target: &str,
         script: Option<String>,
@@ -864,6 +880,8 @@ async fn main() -> Result<()> {
             fs::copy(&src, &dst).with_context(|| format!("copy {}", src.display()))?;
         }
     }
+
+    device::set_device_ips(cfg.devices.iter().cloned().collect());
 
     // Fail early if the default script is missing.
     find_script(&cfg.script)?;

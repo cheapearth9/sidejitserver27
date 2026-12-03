@@ -18,7 +18,7 @@ use idevice::{
     debug_proxy::{DebugProxyClient, DebugserverCommand},
     installation_proxy::InstallationProxyClient,
     mobile_image_mounter::ImageMounter,
-    provider::{IdeviceProvider, UsbmuxdProvider},
+    provider::{IdeviceProvider, TcpProvider, UsbmuxdProvider},
     rsd::RsdHandshake,
     services::lockdown::LockdownClient,
     tcp::handle::AdapterHandle,
@@ -617,7 +617,7 @@ fn uses_cryptex_ddi(product_version: &str) -> bool {
         || matches!((major, minor), (Some(26), Some(minor)) if minor >= 4)
 }
 
-async fn ddi_device_info(provider: &UsbmuxdProvider) -> Result<(String, String)> {
+async fn ddi_device_info(provider: &dyn IdeviceProvider) -> Result<(String, String)> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -637,7 +637,7 @@ async fn ddi_device_info(provider: &UsbmuxdProvider) -> Result<(String, String)>
     Ok((version, product_type))
 }
 
-async fn unique_chip_id(provider: &UsbmuxdProvider) -> Result<u64> {
+async fn unique_chip_id(provider: &dyn IdeviceProvider) -> Result<u64> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -721,7 +721,7 @@ async fn cached_ddi(directory: &str, cryptex: bool, on_download: impl FnOnce()) 
     Ok(path)
 }
 
-pub async fn check_requires_scripts(provider: &UsbmuxdProvider) -> Result<(bool, bool)> {
+pub async fn check_requires_scripts(provider: &dyn IdeviceProvider) -> Result<(bool, bool)> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     if let Ok(pairing_file) = provider.get_pairing_file().await {
         let _ = lockdown.start_session(&pairing_file).await;
@@ -742,7 +742,7 @@ pub async fn check_requires_scripts(provider: &UsbmuxdProvider) -> Result<(bool,
     Ok((has_txm, is_ios_26_or_newer(&product_version)))
 }
 
-pub async fn enable_wireless_debugging(provider: &UsbmuxdProvider) -> Result<bool> {
+pub async fn enable_wireless_debugging(provider: &dyn IdeviceProvider) -> Result<bool> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -757,13 +757,13 @@ pub async fn enable_wireless_debugging(provider: &UsbmuxdProvider) -> Result<boo
     Ok(true)
 }
 
-pub async fn query_developer_mode(provider: &UsbmuxdProvider) -> Result<bool> {
+pub async fn query_developer_mode(provider: &dyn IdeviceProvider) -> Result<bool> {
     let mut mounter = ImageMounter::connect(provider).await?;
     Ok(mounter.query_developer_mode_status().await?)
 }
 
 pub async fn ensure_developer_disk_image(
-    provider: &UsbmuxdProvider,
+    provider: &dyn IdeviceProvider,
     can_mount: bool,
     on_download: impl FnOnce(),
 ) -> Result<bool> {
@@ -957,7 +957,7 @@ async fn configure_no_ack_mode(
     Ok(())
 }
 
-async fn connect_rsd(provider: &UsbmuxdProvider) -> Result<(AdapterHandle, RsdHandshake)> {
+async fn connect_rsd(provider: &dyn IdeviceProvider) -> Result<(AdapterHandle, RsdHandshake)> {
     let proxy = CoreDeviceProxy::connect(provider).await?;
     let rsd_port = proxy.tunnel_info().server_rsd_port;
     let adapter = proxy.create_software_tunnel()?;
@@ -967,14 +967,45 @@ async fn connect_rsd(provider: &UsbmuxdProvider) -> Result<(AdapterHandle, RsdHa
     Ok((adapter, handshake))
 }
 
-pub async fn provider_for_udid(udid: &str) -> Result<UsbmuxdProvider> {
-    let mut mux = UsbmuxdConnection::default().await?;
-    let devices = mux.get_devices().await?;
-    let device = devices
-        .into_iter()
-        .find(|device| device.udid == udid)
-        .with_context(|| format!("device {udid} is no longer connected"))?;
-    Ok(device.to_provider(UsbmuxdAddr::default(), LABEL))
+static DEVICE_IPS: std::sync::OnceLock<std::collections::HashMap<String, std::net::IpAddr>> =
+    std::sync::OnceLock::new();
+
+/// Devices reachable directly by IP (e.g. a Tailscale address), keyed by UDID.
+pub fn set_device_ips(ips: std::collections::HashMap<String, std::net::IpAddr>) {
+    let _ = DEVICE_IPS.set(ips);
+}
+
+async fn load_pairing_file(udid: &str) -> Result<idevice::pairing_file::PairingFile> {
+    if let Ok(mut mux) = UsbmuxdConnection::default().await {
+        if let Ok(pairing) = mux.get_pair_record(udid).await {
+            return Ok(pairing);
+        }
+    }
+    let path = format!("/var/lib/lockdown/{udid}.plist");
+    idevice::pairing_file::PairingFile::read_from_file(&path)
+        .with_context(|| format!("read pairing file {path} (try running with sudo)"))
+}
+
+pub async fn provider_for_udid(udid: &str) -> Result<Box<dyn IdeviceProvider>> {
+    // Prefer usbmuxd/netmuxd (USB or local network) when it lists the device.
+    if let Ok(mut mux) = UsbmuxdConnection::default().await {
+        if let Ok(devices) = mux.get_devices().await {
+            if let Some(device) = devices.into_iter().find(|device| device.udid == udid) {
+                return Ok(Box::new(device.to_provider(UsbmuxdAddr::default(), LABEL)));
+            }
+        }
+    }
+    // Otherwise connect straight to the device's IP, if one was given (--device).
+    if let Some(addr) = DEVICE_IPS.get().and_then(|m| m.get(udid)) {
+        let pairing_file = load_pairing_file(udid).await?;
+        return Ok(Box::new(TcpProvider {
+            addr: *addr,
+            scope_id: None,
+            pairing_file,
+            label: LABEL.to_string(),
+        }));
+    }
+    anyhow::bail!("device {udid} is no longer connected")
 }
 
 pub async fn provider_for_udid_with_connection(
