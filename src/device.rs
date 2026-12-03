@@ -617,7 +617,7 @@ fn uses_cryptex_ddi(product_version: &str) -> bool {
         || matches!((major, minor), (Some(26), Some(minor)) if minor >= 4)
 }
 
-async fn ddi_device_info(provider: &dyn IdeviceProvider) -> Result<(String, String)> {
+async fn ddi_device_info(provider: &AnyProvider) -> Result<(String, String)> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -637,7 +637,7 @@ async fn ddi_device_info(provider: &dyn IdeviceProvider) -> Result<(String, Stri
     Ok((version, product_type))
 }
 
-async fn unique_chip_id(provider: &dyn IdeviceProvider) -> Result<u64> {
+async fn unique_chip_id(provider: &AnyProvider) -> Result<u64> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -721,7 +721,7 @@ async fn cached_ddi(directory: &str, cryptex: bool, on_download: impl FnOnce()) 
     Ok(path)
 }
 
-pub async fn check_requires_scripts(provider: &dyn IdeviceProvider) -> Result<(bool, bool)> {
+pub async fn check_requires_scripts(provider: &AnyProvider) -> Result<(bool, bool)> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     if let Ok(pairing_file) = provider.get_pairing_file().await {
         let _ = lockdown.start_session(&pairing_file).await;
@@ -742,7 +742,7 @@ pub async fn check_requires_scripts(provider: &dyn IdeviceProvider) -> Result<(b
     Ok((has_txm, is_ios_26_or_newer(&product_version)))
 }
 
-pub async fn enable_wireless_debugging(provider: &dyn IdeviceProvider) -> Result<bool> {
+pub async fn enable_wireless_debugging(provider: &AnyProvider) -> Result<bool> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     lockdown
         .start_session(&provider.get_pairing_file().await?)
@@ -757,13 +757,13 @@ pub async fn enable_wireless_debugging(provider: &dyn IdeviceProvider) -> Result
     Ok(true)
 }
 
-pub async fn query_developer_mode(provider: &dyn IdeviceProvider) -> Result<bool> {
+pub async fn query_developer_mode(provider: &AnyProvider) -> Result<bool> {
     let mut mounter = ImageMounter::connect(provider).await?;
     Ok(mounter.query_developer_mode_status().await?)
 }
 
 pub async fn ensure_developer_disk_image(
-    provider: &dyn IdeviceProvider,
+    provider: &AnyProvider,
     can_mount: bool,
     on_download: impl FnOnce(),
 ) -> Result<bool> {
@@ -957,7 +957,7 @@ async fn configure_no_ack_mode(
     Ok(())
 }
 
-async fn connect_rsd(provider: &dyn IdeviceProvider) -> Result<(AdapterHandle, RsdHandshake)> {
+async fn connect_rsd(provider: &AnyProvider) -> Result<(AdapterHandle, RsdHandshake)> {
     let proxy = CoreDeviceProxy::connect(provider).await?;
     let rsd_port = proxy.tunnel_info().server_rsd_port;
     let adapter = proxy.create_software_tunnel()?;
@@ -965,6 +965,52 @@ async fn connect_rsd(provider: &dyn IdeviceProvider) -> Result<(AdapterHandle, R
     let stream = adapter.connect(rsd_port).await?;
     let handshake = RsdHandshake::new(stream).await?;
     Ok((adapter, handshake))
+}
+
+/// A device connection: usbmuxd/netmuxd (USB or local network) or a direct TCP address.
+#[derive(Debug)]
+pub enum AnyProvider {
+    Usb(UsbmuxdProvider),
+    Tcp(TcpProvider),
+}
+
+impl IdeviceProvider for AnyProvider {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<idevice::Idevice, idevice::IdeviceError>>
+                + Send,
+        >,
+    > {
+        match self {
+            AnyProvider::Usb(p) => p.connect(port),
+            AnyProvider::Tcp(p) => p.connect(port),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            AnyProvider::Usb(p) => p.label(),
+            AnyProvider::Tcp(p) => p.label(),
+        }
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<idevice::pairing_file::PairingFile, idevice::IdeviceError>,
+                > + Send,
+        >,
+    > {
+        match self {
+            AnyProvider::Usb(p) => p.get_pairing_file(),
+            AnyProvider::Tcp(p) => p.get_pairing_file(),
+        }
+    }
 }
 
 static DEVICE_IPS: std::sync::OnceLock<std::collections::HashMap<String, std::net::IpAddr>> =
@@ -986,19 +1032,21 @@ async fn load_pairing_file(udid: &str) -> Result<idevice::pairing_file::PairingF
         .with_context(|| format!("read pairing file {path} (try running with sudo)"))
 }
 
-pub async fn provider_for_udid(udid: &str) -> Result<Box<dyn IdeviceProvider>> {
+pub async fn provider_for_udid(udid: &str) -> Result<AnyProvider> {
     // Prefer usbmuxd/netmuxd (USB or local network) when it lists the device.
     if let Ok(mut mux) = UsbmuxdConnection::default().await {
         if let Ok(devices) = mux.get_devices().await {
             if let Some(device) = devices.into_iter().find(|device| device.udid == udid) {
-                return Ok(Box::new(device.to_provider(UsbmuxdAddr::default(), LABEL)));
+                return Ok(AnyProvider::Usb(
+                    device.to_provider(UsbmuxdAddr::default(), LABEL),
+                ));
             }
         }
     }
     // Otherwise connect straight to the device's IP, if one was given (--device).
     if let Some(addr) = DEVICE_IPS.get().and_then(|m| m.get(udid)) {
         let pairing_file = load_pairing_file(udid).await?;
-        return Ok(Box::new(TcpProvider {
+        return Ok(AnyProvider::Tcp(TcpProvider {
             addr: *addr,
             scope_id: None,
             pairing_file,
@@ -1011,7 +1059,7 @@ pub async fn provider_for_udid(udid: &str) -> Result<Box<dyn IdeviceProvider>> {
 pub async fn provider_for_udid_with_connection(
     udid: &str,
     connection: DeviceConnection,
-) -> Result<UsbmuxdProvider> {
+) -> Result<AnyProvider> {
     let mut mux = UsbmuxdConnection::default().await?;
     let devices = mux.get_devices().await?;
     let device = devices
@@ -1025,7 +1073,9 @@ pub async fn provider_for_udid_with_connection(
                 connection.label()
             )
         })?;
-    Ok(device.to_provider(UsbmuxdAddr::default(), LABEL))
+    Ok(AnyProvider::Usb(
+        device.to_provider(UsbmuxdAddr::default(), LABEL),
+    ))
 }
 
 pub fn prepare_memory_region_packets(start_addr: u64, region_size: u64) -> Vec<u8> {

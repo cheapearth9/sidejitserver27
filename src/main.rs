@@ -29,9 +29,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use idevice::{
-    IdeviceService, installation_proxy::InstallationProxyClient, provider::IdeviceProvider,
-};
+use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -374,7 +372,7 @@ fn err_json(e: impl std::fmt::Display) -> String {
     json!({ "ERROR": e.to_string() }).to_string()
 }
 
-async fn installed_apps(provider: &dyn IdeviceProvider, all: bool) -> Result<Vec<AppEntry>> {
+async fn installed_apps(provider: &device::AnyProvider, all: bool) -> Result<Vec<AppEntry>> {
     let mut client = InstallationProxyClient::connect(provider).await?;
     let apps = client.get_apps(Some("Any"), None).await?;
     let mut out = Vec::new();
@@ -582,7 +580,7 @@ impl Worker {
 
     async fn enable(
         &mut self,
-        provider: &dyn IdeviceProvider,
+        provider: &device::AnyProvider,
         udid: &str,
         target: &str,
         script: Option<String>,
