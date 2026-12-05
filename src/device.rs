@@ -1013,12 +1013,32 @@ impl IdeviceProvider for AnyProvider {
     }
 }
 
-static DEVICE_IPS: std::sync::OnceLock<std::collections::HashMap<String, std::net::IpAddr>> =
+static DEVICE_IPS: std::sync::OnceLock<std::collections::HashMap<String, Vec<std::net::IpAddr>>> =
     std::sync::OnceLock::new();
 
-/// Devices reachable directly by IP (e.g. a Tailscale address), keyed by UDID.
-pub fn set_device_ips(ips: std::collections::HashMap<String, std::net::IpAddr>) {
-    let _ = DEVICE_IPS.set(ips);
+/// Devices reachable directly by IP (LAN and/or Tailscale), keyed by UDID.
+/// A UDID can have several addresses; the first reachable one is used.
+pub fn set_device_ips(ips: Vec<(String, std::net::IpAddr)>) {
+    let mut map: std::collections::HashMap<String, Vec<std::net::IpAddr>> = Default::default();
+    for (udid, ip) in ips {
+        map.entry(udid).or_default().push(ip);
+    }
+    let _ = DEVICE_IPS.set(map);
+}
+
+/// Pick the first address whose lockdown port (62078) accepts a connection.
+async fn first_reachable(addrs: &[std::net::IpAddr]) -> Option<std::net::IpAddr> {
+    for addr in addrs {
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::TcpStream::connect((*addr, 62078)),
+        )
+        .await;
+        if matches!(probe, Ok(Ok(_))) {
+            return Some(*addr);
+        }
+    }
+    None
 }
 
 async fn load_pairing_file(udid: &str) -> Result<idevice::pairing_file::PairingFile> {
@@ -1044,10 +1064,17 @@ pub async fn provider_for_udid(udid: &str) -> Result<AnyProvider> {
         }
     }
     // Otherwise connect straight to the device's IP, if one was given (--device).
-    if let Some(addr) = DEVICE_IPS.get().and_then(|m| m.get(udid)) {
+    if let Some(addrs) = DEVICE_IPS.get().and_then(|m| m.get(udid)) {
+        let Some(addr) = first_reachable(addrs).await else {
+            anyhow::bail!(
+                "device {udid} is not reachable at any --device address ({}); \
+                 is it on the same network, and is netmuxd running?",
+                addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+            );
+        };
         let pairing_file = load_pairing_file(udid).await?;
         return Ok(AnyProvider::Tcp(TcpProvider {
-            addr: *addr,
+            addr,
             scope_id: None,
             pairing_file,
             label: LABEL.to_string(),

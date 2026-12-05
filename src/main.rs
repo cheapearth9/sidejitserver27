@@ -879,7 +879,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    device::set_device_ips(cfg.devices.iter().cloned().collect());
+    device::set_device_ips(cfg.devices.clone());
 
     // Fail early if the default script is missing.
     find_script(&cfg.script)?;
